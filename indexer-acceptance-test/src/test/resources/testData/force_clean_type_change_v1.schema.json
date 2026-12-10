@@ -1,0 +1,36 @@
+{
+  "schemaInfo": {
+    "schemaIdentity": {
+      "authority": "tenant1",
+      "source": "indexer<timestamp>",
+      "entityType": "force-clean-type-change--Integration",
+      "schemaVersionMajor": 1,
+      "schemaVersionMinor": 0,
+      "schemaVersionPatch": 0
+    },
+    "status": "DEVELOPMENT"
+  },
+  "schema": {
+    "properties": {
+      "id": {
+        "description": "The unique identifier of the document in the system.",
+        "title": "Entity ID",
+        "type": "string"
+      },
+      "data": {
+        "allOf": [
+          {
+            "type": "object",
+            "properties": {
+              "MeasuredValue": {
+                "type": "string",
+                "title": "Measured Value",
+                "description": "Initially mapped as string; changed to integer in v2"
+              }
+            }
+          }
+        ]
+      }
+    }
+  }
+}

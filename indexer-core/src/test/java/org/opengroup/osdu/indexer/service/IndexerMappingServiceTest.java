@@ -16,6 +16,7 @@ package org.opengroup.osdu.indexer.service;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertThrows;
+import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doReturn;
@@ -41,12 +42,15 @@ import co.elastic.clients.elasticsearch.indices.GetMappingResponse;
 import co.elastic.clients.elasticsearch.indices.PutMappingRequest;
 import co.elastic.clients.elasticsearch.indices.PutMappingResponse;
 import co.elastic.clients.elasticsearch.indices.get_mapping.IndexMappingRecord;
+import co.elastic.clients.json.JsonpUtils;
 import com.google.gson.Gson;
 import java.io.IOException;
 import java.io.StringReader;
 import java.util.Collection;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Map;
+import java.util.Set;
 import org.apache.http.HttpStatus;
 import org.apache.http.StatusLine;
 import org.elasticsearch.client.Response;
@@ -54,6 +58,7 @@ import org.elasticsearch.client.RestClient;
 import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
+import org.mockito.ArgumentCaptor;
 import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.MockedStatic;
@@ -72,7 +77,7 @@ import org.opengroup.osdu.indexer.util.CustomIndexAnalyzerSetting;
 import org.opengroup.osdu.indexer.util.ElasticClientHandler;
 import org.opengroup.osdu.indexer.util.TypeMapper;
 import org.springframework.boot.test.context.SpringBootTest;
-import org.springframework.boot.test.mock.mockito.MockBean;
+import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.context.junit4.SpringRunner;
 
 @RunWith(SpringRunner.class)
@@ -106,7 +111,7 @@ public class IndexerMappingServiceTest {
     private ElasticIndexNameResolver elasticIndexNameResolver;
     @Mock
     private XcollaborationHolder xcollaborationHolder;
-    @MockBean
+    @MockitoBean
     private IFeatureFlag featureFlag;
     @Mock
     private CustomIndexAnalyzerSetting customIndexAnalyzerSetting;
@@ -136,7 +141,7 @@ public class IndexerMappingServiceTest {
         when(this.restClient.performRequest(any())).thenReturn(response);
         when(this.response.getStatusLine()).thenReturn(statusLine);
         when(this.statusLine.getStatusCode()).thenReturn(200);
-        when(xcollaborationHolder.isFeatureEnabledAndHeaderExists()).thenReturn(false);
+        when(xcollaborationHolder.isXcollaborationHeaderExists()).thenReturn(false);
 
         when(this.elasticsearchClient.indices()).thenReturn(this.indicesClient);
         GetMappingResponse mappingResponse = mock(GetMappingResponse.class);
@@ -314,11 +319,39 @@ public class IndexerMappingServiceTest {
     }
 
     @Test
+    public void should_addMissingMetaAttributesWithKindValues_givenIndexCreatedWithoutThem() throws Exception {
+        // an index created by an older version only knows about "id"; every other meta attribute is missing
+        doReturn("{\"properties\":{\"id\":{\"type\":\"keyword\"}}}").when(this.sut).getIndexMapping(elasticsearchClient, index);
+
+        PutMappingResponse mappingResponse = mock(PutMappingResponse.class);
+        doReturn(true).when(mappingResponse).acknowledged();
+        doReturn(mappingResponse).when(this.indicesClient).putMapping(any(PutMappingRequest.class));
+
+        this.sut.syncMetaAttributeIndexMappingIfRequired(elasticsearchClient, indexSchema);
+
+        ArgumentCaptor<PutMappingRequest> captor = ArgumentCaptor.forClass(PutMappingRequest.class);
+        verify(this.indicesClient, times(1)).putMapping(captor.capture());
+        PutMappingRequest request = captor.getValue();
+        assertEquals(index, request.index().get(0));
+
+        Set<String> expectedMissing = new HashSet<>(TypeMapper.getMetaAttributesKeys());
+        expectedMissing.remove(RecordMetaAttribute.ID.getValue());
+        expectedMissing.remove(XcollaborationHolder.X_COLLABORATION);
+        // only the missing attributes are added; the existing "id" mapping is not resent
+        assertEquals(expectedMissing, request.properties().keySet());
+
+        // authority and source are constant keywords holding the values taken from the kind (tenant:test:test:1.0.0)
+        String sent = JsonpUtils.toString(request);
+        assertTrue(sent, sent.contains("\"value\":\"tenant\""));
+        assertTrue(sent, sent.contains("\"value\":\"test\""));
+        verify(this.indexCache).put(String.format("metaAttributeMappingSynced-%s", index), true);
+    }
+
+    @Test
     public void should_applyNoUpdate_onDataChange_givenMetaUpdate_onIndex() throws Exception {
         final String cacheKey = String.format("metaAttributeMappingSynced-%s", index);
         final String mapping = "{\"dynamic\":\"false\",\"properties\":{\"acl\":{\"properties\":{\"owners\":{\"type\":\"keyword\"},\"viewers\":{\"type\":\"keyword\"}}},\"ancestry\":{\"properties\":{\"parents\":{\"type\":\"keyword\"}}},\"authority\":{\"type\":\"constant_keyword\",\"value\":\"opendes\"},\"createTime\":{\"type\":\"date\"},\"createUser\":{\"type\":\"keyword\"},\"data\":{\"properties\":{\"message\":{\"type\":\"text\",\"fields\":{\"keyword\":{\"type\":\"keyword\",\"null_value\":\"null\",\"ignore_above\":256}}}}},\"id\":{\"type\":\"keyword\"},\"index\":{\"properties\":{\"lastUpdateTime\":{\"type\":\"date\"},\"statusCode\":{\"type\":\"integer\"},\"trace\":{\"type\":\"text\"}}},\"kind\":{\"type\":\"keyword\"},\"legal\":{\"properties\":{\"legaltags\":{\"type\":\"keyword\"},\"otherRelevantDataCountries\":{\"type\":\"keyword\"},\"status\":{\"type\":\"keyword\"}}},\"modifyTime\":{\"type\":\"date\"},\"modifyUser\":{\"type\":\"keyword\"},\"namespace\":{\"type\":\"keyword\"},\"source\":{\"type\":\"constant_keyword\",\"value\":\"test\"},\"tags\":{\"type\":\"flattened\"},\"type\":{\"type\":\"keyword\"},\"version\":{\"type\":\"long\"},\"x-acl\":{\"type\":\"keyword\"},\"bagOfWords\":{\"search_analyzer\":\"whitespace\",\"analyzer\":\"detailExtractor\",\"store\":true,\"type\":\"text\",\"fields\":{\"autocomplete\":{\"type\":\"completion\",\"analyzer\":\"detailExtractor\",\"search_analyzer\":\"whitespace\",\"max_input_length\":256}}}}}";
         doReturn(mapping).when(this.sut).getIndexMapping(elasticsearchClient, index);
-        when(this.featureFlag.isFeatureEnabled(BAG_OF_WORDS_FEATURE_NAME)).thenReturn(false);
 
         when(this.elasticsearchClient.indices()).thenReturn(this.indicesClient);
         GetMappingResponse mappingResponse = mock(GetMappingResponse.class);
@@ -332,7 +365,6 @@ public class IndexerMappingServiceTest {
 
         verify(this.indexCache, times(1)).get(cacheKey);
         verify(this.indexCache, times(1)).put(cacheKey, true);
-        verify(this.featureFlag, times(1)).isFeatureEnabled(BAG_OF_WORDS_FEATURE_NAME);
         try (MockedStatic<TypeMapper> theMock = Mockito.mockStatic(TypeMapper.class)) {
             theMock.verifyNoInteractions();
         }
