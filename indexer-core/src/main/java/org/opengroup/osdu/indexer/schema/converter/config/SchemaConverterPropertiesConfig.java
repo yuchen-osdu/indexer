@@ -31,6 +31,7 @@ import org.opengroup.osdu.indexer.util.BooleanFeatureFlagClient;
 import org.springframework.stereotype.Component;
 
 import static org.opengroup.osdu.indexer.config.IndexerConfigurationProperties.MAP_BOOL2STRING_FEATURE_NAME;
+import static org.opengroup.osdu.indexer.model.Constants.AS_INGESTED_COORDINATES_FEATURE_NAME;
 
 @Component
 @ConfigurationProperties(prefix = "schema.converter")
@@ -130,6 +131,11 @@ public class SchemaConverterPropertiesConfig implements SchemaConverterConfig {
             primitiveTypesMap = getDefaultPrimitiveTypesMap();
         }
         return primitiveTypesMap;
+    }
+
+    @Override
+    public boolean isAsIngestedCoordinatesEnabled() {
+        return this.featureFlagChecker.isFeatureEnabled(AS_INGESTED_COORDINATES_FEATURE_NAME);
     }
 
     private Set<String> getDefaultArraysTypesForProcessing() {
