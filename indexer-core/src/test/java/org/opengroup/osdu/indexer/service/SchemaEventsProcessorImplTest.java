@@ -17,6 +17,10 @@
 
 package org.opengroup.osdu.indexer.service;
 
+import org.junit.Rule;
+import org.mockito.junit.MockitoJUnit;
+import org.mockito.junit.MockitoRule;
+import static java.util.Arrays.asList;
 import static java.util.Collections.singletonList;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.fail;
@@ -26,8 +30,8 @@ import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
-import static org.springframework.http.HttpStatus.BAD_REQUEST;
 import static org.springframework.http.HttpStatus.INTERNAL_SERVER_ERROR;
 
 import co.elastic.clients.elasticsearch.ElasticsearchClient;
@@ -52,6 +56,9 @@ import org.springframework.test.context.junit4.SpringRunner;
 
 @RunWith(SpringRunner.class)
 public class SchemaEventsProcessorImplTest {
+
+    @Rule
+    public MockitoRule mockitoRule = MockitoJUnit.rule();
 
     @Mock
     private IndexSchemaService indexSchemaService;
@@ -97,18 +104,43 @@ public class SchemaEventsProcessorImplTest {
     }
 
     @Test
-    public void should_throwError_given_unsupportedEvent() {
-        SchemaInfo event1 = new SchemaInfo("slb:indexer:test-data--SchemaEventIntegration:1.0.0", "delete");
+    public void should_ignore_schemaDeleteEvent() throws IOException {
+        SchemaInfo deleteEvent = new SchemaInfo("slb:indexer:test-data--SchemaEventIntegration:1.0.0", "delete");
 
-        try {
-            this.sut.processSchemaMessages(singletonList(event1));
-            fail("Should throw exception");
-        } catch (AppException e) {
-            assertEquals(BAD_REQUEST.value(), e.getError().getCode());
-            assertEquals("Error parsing schema events in request payload.", e.getError().getMessage());
-        } catch (Exception e) {
-            fail("Should not throw this exception" + e.getMessage());
-        }
+        this.sut.processSchemaMessages(singletonList(deleteEvent));
+
+        verifyNoInteractions(this.requestScopedClient, this.indexSchemaService, this.auditLogger);
+    }
+
+    @Test
+    public void should_ignore_unknownEvent() throws IOException {
+        SchemaInfo unknownEvent = new SchemaInfo("slb:indexer:test-data--SchemaEventIntegration:1.0.0", "unsupported");
+
+        this.sut.processSchemaMessages(singletonList(unknownEvent));
+
+        verifyNoInteractions(this.requestScopedClient, this.indexSchemaService, this.auditLogger);
+    }
+
+    @Test
+    public void should_ignore_nullAndEmptySchemaEventBatches() throws IOException {
+        this.sut.processSchemaMessages(null);
+        this.sut.processSchemaMessages(asList((SchemaInfo) null));
+
+        verifyNoInteractions(this.requestScopedClient, this.indexSchemaService, this.auditLogger);
+    }
+
+    @Test
+    public void should_ignore_unknownEvents_and_process_upsertEvent_inSameBatch() throws IOException, URISyntaxException {
+        SchemaInfo deleteEvent = new SchemaInfo("slb:indexer:test-data--SchemaEventDelete:1.0.0", "delete");
+        SchemaInfo unknownEvent = new SchemaInfo("slb:indexer:test-data--SchemaEventUnknown:1.0.0", "unsupported");
+        SchemaInfo createEvent = new SchemaInfo("slb:indexer:test-data--SchemaEventCreate:1.0.0", "create");
+        this.restClient = mock(ElasticsearchClient.class);
+        when(requestScopedClient.getClient()).thenReturn(restClient);
+
+        this.sut.processSchemaMessages(asList(deleteEvent, unknownEvent, null, createEvent));
+
+        verify(this.indexSchemaService, times(1)).processSchemaUpsertEvent(this.restClient, createEvent.getKind());
+        verify(this.auditLogger, times(1)).indexMappingUpsertSuccess(singletonList(createEvent.getKind()));
     }
 
     @Test

@@ -19,6 +19,7 @@ import org.junit.Assert;
 import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
+import org.mockito.InOrder;
 import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.MockedStatic;
@@ -40,7 +41,10 @@ import java.util.*;
 import static org.junit.Assert.fail;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyString;
-import static org.mockito.Matchers.any;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.inOrder;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -70,6 +74,8 @@ public class ReindexServiceTest {
     private IndexerQueueTaskBuilder indexerQueueTaskBuilder;
     @Mock
     private JaxRsDpsLog log;
+    @Mock
+    private IndexSchemaService indexSchemaService;
     @InjectMocks
     private ReindexServiceImpl sut;
 
@@ -181,5 +187,57 @@ public class ReindexServiceTest {
         Assert.assertEquals(1, records.getNotFound().size());
         verify(indexerQueueTaskBuilder).createWorkerTask("{\"data\":\"[{\\\"id\\\":\\\"id1\\\",\\\"kind\\\":\\\"kind1\\\",\\\"op\\\":\\\"create\\\"}]\",\"attributes\":{}}", 0L, headers);
         verify(indexerQueueTaskBuilder).createWorkerTask("{\"data\":\"[{\\\"id\\\":\\\"id2\\\",\\\"kind\\\":\\\"kind2\\\",\\\"op\\\":\\\"delete\\\"}]\",\"attributes\":{}}", 0L, headers);
+    }
+
+    @Test
+    public void should_rebuildIndexFromStorageSchemaBeforeReplayingRecords_givenForceClean() throws Exception {
+        recordQueryResponse.setResults(new ArrayList<>(List.of("test1")));
+        when(storageService.getRecordsByKind(any())).thenReturn(recordQueryResponse);
+
+        sut.reindexKind(recordReindexRequest, true, false);
+
+        // the index (and its mapping) must be recreated from the storage schema before any record is replayed,
+        // otherwise a changed field type would still be indexed into the stale mapping
+        InOrder order = inOrder(indexSchemaService, storageService, indexerQueueTaskBuilder);
+        order.verify(indexSchemaService).syncIndexMappingWithStorageSchema("tenant:test:test:1.0.0");
+        order.verify(storageService).getRecordsByKind(any());
+        order.verify(indexerQueueTaskBuilder).createWorkerTask(anyString(), eq(30000L), any());
+        verify(indexSchemaService, never()).processSchemaUpsert(anyString());
+    }
+
+    @Test
+    public void should_mergeSchemaMappingWithoutDroppingIndex_givenUpdateSchemaMapping() throws Exception {
+        recordQueryResponse.setResults(new ArrayList<>(List.of("test1")));
+        when(storageService.getRecordsByKind(any())).thenReturn(recordQueryResponse);
+
+        sut.reindexKind(recordReindexRequest, false, true);
+
+        verify(indexSchemaService).processSchemaUpsert("tenant:test:test:1.0.0");
+        verify(indexSchemaService, never()).syncIndexMappingWithStorageSchema(anyString());
+        verify(indexerQueueTaskBuilder).createWorkerTask(anyString(), eq(15000L), any());
+    }
+
+    @Test
+    public void should_preferForceClean_givenBothForceCleanAndUpdateSchemaMapping() throws Exception {
+        recordQueryResponse.setResults(new ArrayList<>(List.of("test1")));
+        when(storageService.getRecordsByKind(any())).thenReturn(recordQueryResponse);
+
+        sut.reindexKind(recordReindexRequest, true, true);
+
+        verify(indexSchemaService).syncIndexMappingWithStorageSchema("tenant:test:test:1.0.0");
+        verify(indexSchemaService, never()).processSchemaUpsert(anyString());
+        verify(indexerQueueTaskBuilder).createWorkerTask(anyString(), eq(30000L), any());
+    }
+
+    @Test
+    public void should_leaveIndexUntouched_givenPlainReindex() throws Exception {
+        recordQueryResponse.setResults(new ArrayList<>(List.of("test1")));
+        when(storageService.getRecordsByKind(any())).thenReturn(recordQueryResponse);
+
+        sut.reindexKind(recordReindexRequest, false, false);
+
+        verify(indexSchemaService, never()).syncIndexMappingWithStorageSchema(anyString());
+        verify(indexSchemaService, never()).processSchemaUpsert(anyString());
+        verify(indexerQueueTaskBuilder).createWorkerTask(anyString(), eq(0L), any());
     }
 }

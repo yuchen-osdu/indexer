@@ -91,7 +91,7 @@ public class IndexAliasServiceImplTest {
         when(elasticIndexNameResolver.isIndexAliasSupported(any())).thenReturn(true);
         when(restHighLevelClient.indices()).thenReturn(indicesClient);
         when(indicesClient.getAlias(any(GetAliasRequest.class))).thenReturn(getAliasesNotFoundResponse);
-        when(getAliasesNotFoundResponse.result()).thenReturn(Collections.emptyMap());
+        when(getAliasesNotFoundResponse.aliases()).thenReturn(Collections.emptyMap());
         when(indicesClient.putAlias(any(PutAliasRequest.class))).thenReturn(putAliasResponse);
 
         boolean ok = sut.createIndexAlias(restHighLevelClient, kind);
@@ -104,7 +104,7 @@ public class IndexAliasServiceImplTest {
 
         Map<String, IndexAliases> result = Map.of("some_alias", IndexAliases.of(builder -> builder.aliases(aliases)));
 
-        GetAliasResponse getAliasResponse = GetAliasResponse.of(g -> g.result(result));
+        GetAliasResponse getAliasResponse = GetAliasResponse.of(g -> g.aliases(result));
 
         // Mock UpdateAliasesResponse
         PutAliasResponse putAliasResponse = PutAliasResponse.of(builder -> builder.acknowledged(true));
@@ -134,7 +134,7 @@ public class IndexAliasServiceImplTest {
         when(elasticIndexNameResolver.isIndexAliasSupported(any())).thenReturn(true);
         when(restHighLevelClient.indices()).thenReturn(indicesClient);
         when(indicesClient.getAlias(any(GetAliasRequest.class))).thenReturn(getAliasesNotFoundResponse);
-        when(getAliasesNotFoundResponse.result()).thenReturn(Collections.emptyMap());
+        when(getAliasesNotFoundResponse.aliases()).thenReturn(Collections.emptyMap());
         when(indicesClient.putAlias(any(PutAliasRequest.class))).thenReturn(putAliasResponse);
 
         boolean ok = sut.createIndexAlias(restHighLevelClient, kind);
@@ -148,7 +148,7 @@ public class IndexAliasServiceImplTest {
         when(elasticIndexNameResolver.isIndexAliasSupported(any())).thenReturn(true);
         when(restHighLevelClient.indices()).thenReturn(indicesClient);
         when(indicesClient.getAlias(any(GetAliasRequest.class))).thenReturn(getAliasesNotFoundResponse);
-        when(getAliasesNotFoundResponse.result()).thenReturn(Collections.emptyMap());
+        when(getAliasesNotFoundResponse.aliases()).thenReturn(Collections.emptyMap());
         when(indicesClient.putAlias(any(PutAliasRequest.class))).thenThrow(IOException.class);
 
         boolean ok = sut.createIndexAlias(restHighLevelClient, kind);
@@ -192,7 +192,7 @@ public class IndexAliasServiceImplTest {
         when(sterms.buckets()).thenReturn(stringTermsBuckets);
 
         when(indicesClient.getAlias(any(GetAliasRequest.class))).thenReturn(getAliasesNotFoundResponse);
-        when(getAliasesNotFoundResponse.result()).thenReturn(Collections.emptyMap());
+        when(getAliasesNotFoundResponse.aliases()).thenReturn(Collections.emptyMap());
         when(indicesClient.putAlias(any(PutAliasRequest.class))).thenReturn(putAliasResponse);
 
         IndexAliasesResult result = sut.createIndexAliasesForAll();
@@ -217,7 +217,7 @@ public class IndexAliasServiceImplTest {
         when(elasticIndexNameResolver.isIndexAliasSupported(any())).thenReturn(true);
         when(restHighLevelClient.indices()).thenReturn(indicesClient);
         when(indicesClient.getAlias(any(GetAliasRequest.class))).thenReturn(getAliasesNotFoundResponse);
-        when(getAliasesNotFoundResponse.result()).thenReturn(Collections.emptyMap());
+        when(getAliasesNotFoundResponse.aliases()).thenReturn(Collections.emptyMap());
         // at least one not ok response should lead to a return of false
         PutAliasResponse failResponse = PutAliasResponse.of(builder -> builder.acknowledged(false));
         PutAliasResponse okResponse = PutAliasResponse.of(builder -> builder.acknowledged(true));
