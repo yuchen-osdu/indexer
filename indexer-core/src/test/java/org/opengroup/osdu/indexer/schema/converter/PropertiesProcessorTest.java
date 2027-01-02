@@ -34,11 +34,13 @@ import org.opengroup.osdu.indexer.util.BooleanFeatureFlagClient;
 import java.io.IOException;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.stream.Collectors;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.mockito.Mockito.when;
 import static org.opengroup.osdu.indexer.config.IndexerConfigurationProperties.MAP_BOOL2STRING_FEATURE_NAME;
+import static org.opengroup.osdu.indexer.model.Constants.AS_INGESTED_COORDINATES_FEATURE_NAME;
 
 @RunWith(MockitoJUnitRunner.class)
 public class PropertiesProcessorTest {
@@ -78,6 +80,37 @@ public class PropertiesProcessorTest {
     public void should_not_process_special_reference() {
         assertFalse(new PropertiesProcessor(null, schemaConverterConfig)
                 .processRef(DEFINITIONS_PREFIX + "a:b:anyCrsGeoJsonFeatureCollection:1.0.0").findAny().isPresent());
+    }
+
+    @Test
+    public void should_emit_asIngestedCoordinates_fields_when_featureFlagEnabled() {
+        when(featureFlagChecker.isFeatureEnabled(AS_INGESTED_COORDINATES_FEATURE_NAME)).thenReturn(true);
+
+        Map<String, String> abstractEntries = new PropertiesProcessor(null, "SpatialLocation.AsIngestedCoordinates", schemaConverterConfig)
+                .processRef(DEFINITIONS_PREFIX + "opendes:wks:AbstractAnyCrsFeatureCollection:1.0.0")
+                .collect(Collectors.toMap(m -> (String) m.get("path"), m -> (String) m.get("kind")));
+
+        assertEquals(6, abstractEntries.size());
+        assertEquals("double", abstractEntries.get("SpatialLocation.AsIngestedCoordinates.FirstPoint.X"));
+        assertEquals("double", abstractEntries.get("SpatialLocation.AsIngestedCoordinates.FirstPoint.Y"));
+        assertEquals("double", abstractEntries.get("SpatialLocation.AsIngestedCoordinates.FirstPoint.Z"));
+        assertEquals("string", abstractEntries.get("SpatialLocation.AsIngestedCoordinates.CoordinateReferenceSystemID"));
+        assertEquals("string", abstractEntries.get("SpatialLocation.AsIngestedCoordinates.VerticalCoordinateReferenceSystemID"));
+        assertEquals("string", abstractEntries.get("SpatialLocation.AsIngestedCoordinates.VerticalUnitID"));
+
+        Map<String, String> legacyEntries = new PropertiesProcessor(null, "SpatialLocation.AsIngestedCoordinates", schemaConverterConfig)
+                .processRef(DEFINITIONS_PREFIX + "a:b:anyCrsGeoJsonFeatureCollection:1.0.0")
+                .collect(Collectors.toMap(m -> (String) m.get("path"), m -> (String) m.get("kind")));
+        assertEquals(abstractEntries, legacyEntries);
+    }
+
+    @Test
+    public void should_not_emit_asIngestedCoordinates_fields_when_pathPrefixMissing() {
+        when(featureFlagChecker.isFeatureEnabled(AS_INGESTED_COORDINATES_FEATURE_NAME)).thenReturn(true);
+
+        assertFalse(new PropertiesProcessor(null, schemaConverterConfig)
+                .processRef(DEFINITIONS_PREFIX + "opendes:wks:AbstractAnyCrsFeatureCollection:1.0.0")
+                .findAny().isPresent());
     }
 
     @Test

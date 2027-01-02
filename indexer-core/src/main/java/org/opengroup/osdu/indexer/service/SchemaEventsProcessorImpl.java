@@ -24,9 +24,11 @@ import co.elastic.clients.elasticsearch._types.ElasticsearchException;
 import jakarta.inject.Inject;
 import java.io.IOException;
 import java.net.URISyntaxException;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import lombok.extern.slf4j.Slf4j;
 import org.apache.http.HttpStatus;
 import org.opengroup.osdu.core.common.model.http.AppException;
 import org.opengroup.osdu.core.common.model.indexer.SchemaInfo;
@@ -37,6 +39,7 @@ import org.opengroup.osdu.indexer.util.ElasticClientHandler;
 import org.opengroup.osdu.indexer.util.RequestScopedElasticsearchClient;
 import org.springframework.stereotype.Component;
 
+@Slf4j
 @Component
 public class SchemaEventsProcessorImpl implements SchemaEventsProcessor {
 
@@ -53,22 +56,12 @@ public class SchemaEventsProcessorImpl implements SchemaEventsProcessor {
 
     @Override
     public void processSchemaMessages(List<SchemaInfo> schemaInfos) throws IOException {
-        Map<String, SchemaOperationType> messages = new HashMap<>();
-
-        if (schemaEventsListenerConfiguration.isListenCreateEvent()) {
-            Map<String, SchemaOperationType> createSchemaMessages = SchemaInfo.getCreateSchemaEvents(schemaInfos);
-            if (!createSchemaMessages.isEmpty()) {
-                messages.putAll(createSchemaMessages);
-            }
+        List<SchemaInfo> supportedSchemaInfos = filterSupportedSchemaInfos(schemaInfos);
+        if (supportedSchemaInfos.isEmpty()) {
+            return;
         }
 
-        if (schemaEventsListenerConfiguration.isListenUpdateEvent()) {
-            Map<String, SchemaOperationType> updateSchemaMessages = SchemaInfo.getUpdateSchemaEvents(schemaInfos);
-            if (!updateSchemaMessages.isEmpty()) {
-                messages.putAll(updateSchemaMessages);
-            }
-        }
-
+        Map<String, SchemaOperationType> messages = collectMessagesToProcess(supportedSchemaInfos);
         if (messages.isEmpty()) {
             return;
         }
@@ -84,6 +77,49 @@ public class SchemaEventsProcessorImpl implements SchemaEventsProcessor {
                     e.getMessage(), e);
             }
         });
+    }
 
+    private List<SchemaInfo> filterSupportedSchemaInfos(List<SchemaInfo> schemaInfos) {
+        List<SchemaInfo> supportedSchemaInfos = new ArrayList<>();
+        if (schemaInfos == null || schemaInfos.isEmpty()) {
+            return supportedSchemaInfos;
+        }
+
+        List<String> ignoredEvents = new ArrayList<>();
+        for (SchemaInfo schemaInfo : schemaInfos) {
+            if (schemaInfo == null) {
+                continue;
+            }
+            if (isSupportedOperation(schemaInfo)) {
+                supportedSchemaInfos.add(schemaInfo);
+            } else {
+                ignoredEvents.add(schemaInfo.getKind() + " (op=" + schemaInfo.getOp() + ")");
+            }
+        }
+
+        if (!ignoredEvents.isEmpty()) {
+            log.info("Ignoring unknown schema events: {}", ignoredEvents);
+        }
+
+        return supportedSchemaInfos;
+    }
+
+    private boolean isSupportedOperation(SchemaInfo schemaInfo) {
+        return SchemaOperationType.create.name().equals(schemaInfo.getOp())
+                || SchemaOperationType.update.name().equals(schemaInfo.getOp());
+    }
+
+    private Map<String, SchemaOperationType> collectMessagesToProcess(List<SchemaInfo> supportedSchemaInfos) {
+        Map<String, SchemaOperationType> messages = new HashMap<>();
+
+        if (schemaEventsListenerConfiguration.isListenCreateEvent()) {
+            messages.putAll(SchemaInfo.getCreateSchemaEvents(supportedSchemaInfos));
+        }
+
+        if (schemaEventsListenerConfiguration.isListenUpdateEvent()) {
+            messages.putAll(SchemaInfo.getUpdateSchemaEvents(supportedSchemaInfos));
+        }
+
+        return messages;
     }
 }

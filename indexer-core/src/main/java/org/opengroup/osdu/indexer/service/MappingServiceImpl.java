@@ -91,7 +91,7 @@ public abstract class MappingServiceImpl implements IMappingService {
             getMappingBuilder.index(index);
             getMappingBuilder.masterTimeout(REQUEST_TIMEOUT);
             GetMappingResponse mappingResponse = client.indices().getMapping(getMappingBuilder.build());
-            Map<String, IndexMappingRecord> mappingRecordMap = mappingResponse.result();
+            Map<String, IndexMappingRecord> mappingRecordMap = mappingResponse.mappings();
             if (mappingRecordMap.isEmpty()) {
                 throw new AppException(HttpStatus.SC_INTERNAL_SERVER_ERROR, "Unknown error", String.format("Error retrieving mapping for kind %s", this.elasticIndexNameResolver.getKindFromIndexName(index)));
             }

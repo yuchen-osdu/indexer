@@ -151,8 +151,8 @@ public class IndexerMappingServiceImpl extends MappingServiceImpl implements IMa
             // data & meta block
             properties.put(Constants.DATA, dataProperties);
 
-            // Add collaborationId if feature enabled and header exists
-            if (xcollaborationHolder.isFeatureEnabledAndHeaderExists()){
+            // Add collaborationId if header exists
+            if (xcollaborationHolder.isXcollaborationHeaderExists()){
                 properties.put(X_COLLABORATION, TypeMapper.getMetaAttributeIndexerMapping(X_COLLABORATION, null));
             }
         }
@@ -208,7 +208,7 @@ public class IndexerMappingServiceImpl extends MappingServiceImpl implements IMa
 
         // want to distinguish two types of project: collaboration and not-collaboration
         final String cacheKey;
-        if (xcollaborationHolder.isFeatureEnabledAndHeaderExists()) {
+        if (xcollaborationHolder.isXcollaborationHeaderExists()) {
             cacheKey = String.format("metaCollaborationAttributeMappingSynced-%s", index);
         } else {
             cacheKey = String.format("metaAttributeMappingSynced-%s", index);
@@ -237,7 +237,10 @@ public class IndexerMappingServiceImpl extends MappingServiceImpl implements IMa
 
         // Let's gather fields that are missingFields in mapping that came from elastic
         List<String> missingFields = getMissingFields(props);
-        postProcessMissingFields(missingFields);
+
+        if (xcollaborationHolder.getCollaborationContext().isEmpty()) {
+            missingFields.remove(X_COLLABORATION);
+        }
 
         if (missingFields.isEmpty()) {
             this.indexCache.put(cacheKey, true);
@@ -297,16 +300,6 @@ public class IndexerMappingServiceImpl extends MappingServiceImpl implements IMa
         this.indexCache.put(cacheKey, true);
     }
 
-    private void postProcessMissingFields(List<String> missing) {
-        if (xcollaborationHolder.isFeatureEnabled() && xcollaborationHolder.getCollaborationContext().isEmpty()) {
-            removeXcollaborationField(missing);
-        }
-    }
-
-    private void removeXcollaborationField(List<String> missing) {
-        missing.remove(X_COLLABORATION);
-    }
-
     /**
      * Let's gather fields, that are missing in mapping that came from elastic,
      * but present in hardcoded TypeMapper.class.
@@ -353,7 +346,7 @@ public class IndexerMappingServiceImpl extends MappingServiceImpl implements IMa
 
         GetMappingResponse response = client.indices().getMapping(request);
 
-        Map<String, IndexMappingRecord> mappings = response.result();
+        Map<String, IndexMappingRecord> mappings = response.mappings();
 
         if (mappings.containsKey(index)) {
             IndexMappingRecord mappingRecord = mappings.get(index);

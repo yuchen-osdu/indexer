@@ -14,8 +14,10 @@
 
 package org.opengroup.osdu.indexer.schema.converter;
 
-import com.fasterxml.jackson.core.type.TypeReference;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.core.type.TypeReference;
+import tools.jackson.core.JacksonException;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.json.JsonMapper;
 import org.junit.Before;
 import org.junit.Ignore;
 import org.junit.Test;
@@ -29,9 +31,9 @@ import org.opengroup.osdu.indexer.schema.converter.config.SchemaConverterPropert
 import org.opengroup.osdu.indexer.schema.converter.exeption.SchemaProcessingException;
 import org.opengroup.osdu.indexer.util.BooleanFeatureFlagClient;
 import static org.opengroup.osdu.indexer.config.IndexerConfigurationProperties.MAP_BOOL2STRING_FEATURE_NAME;
+import static org.opengroup.osdu.indexer.model.Constants.AS_INGESTED_COORDINATES_FEATURE_NAME;
 
 import org.springframework.context.annotation.Configuration;
-import org.springframework.http.converter.json.Jackson2ObjectMapperBuilder;
 import org.springframework.test.context.junit4.SpringRunner;
 import org.springframework.util.ReflectionUtils;
 
@@ -43,6 +45,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -56,7 +59,7 @@ public class SchemaToStorageFormatImplTest {
 
     private static final String KIND = "KIND_VAL";
 
-    private ObjectMapper objectMapper = Jackson2ObjectMapperBuilder.json().build();
+    private ObjectMapper objectMapper = JsonMapper.builder().build();
 
     private JaxRsDpsLog jaxRsDpsLog = Mockito.mock(JaxRsDpsLog.class);
 
@@ -177,6 +180,32 @@ public class SchemaToStorageFormatImplTest {
     }
 
     @Test
+    public void asIngestedCoordinates_FFon_includesDirectAndVirtualProperties() {
+        when(featureFlag.isFeatureEnabled(MAP_BOOL2STRING_FEATURE_NAME)).thenReturn(true);
+        when(featureFlag.isFeatureEnabled(AS_INGESTED_COORDINATES_FEATURE_NAME)).thenReturn(true);
+        schemaConverterPropertiesConfig.resetToDefault();
+
+        String json = getSchemaFromSchemaService("/converter/index-virtual-properties/virtual-properties-schema.json");
+        Map<String, Object> converted = schemaToStorageFormatImpl.convertToMap(json, "osdu:wks:master-data--Wellbore:1.0.0");
+
+        @SuppressWarnings("unchecked")
+        List<Map<String, Object>> schemaItems = (List<Map<String, Object>>) converted.get("schema");
+        Map<String, Object> byPath = new HashMap<>();
+        for (Map<String, Object> item : schemaItems) {
+            byPath.put((String) item.get("path"), item.get("kind"));
+        }
+
+        assertEquals("double", byPath.get("SpatialLocation.AsIngestedCoordinates.FirstPoint.X"));
+        assertEquals("double", byPath.get("SpatialLocation.AsIngestedCoordinates.FirstPoint.Y"));
+        assertEquals("double", byPath.get("SpatialLocation.AsIngestedCoordinates.FirstPoint.Z"));
+        assertEquals("string", byPath.get("SpatialLocation.AsIngestedCoordinates.CoordinateReferenceSystemID"));
+        assertEquals("string", byPath.get("SpatialLocation.AsIngestedCoordinates.VerticalCoordinateReferenceSystemID"));
+        assertEquals("string", byPath.get("SpatialLocation.AsIngestedCoordinates.VerticalUnitID"));
+        assertEquals("double", byPath.get("VirtualProperties.DefaultLocation.AsIngestedCoordinates.FirstPoint.X"));
+        assertEquals("string", byPath.get("VirtualProperties.DefaultLocation.AsIngestedCoordinates.CoordinateReferenceSystemID"));
+    }
+
+    @Test
     public void unmatchedVirtualProperties_FFon() {
         // The actual property "data.Facility" does not exist for "data.VirtualProperties.DefaultName"
         testSingleFile("/converter/index-virtual-properties/unmatched-virtual-properties-schema.json", "osdu:wks:master-data--Wellbore:1.0.0", true);
@@ -240,8 +269,8 @@ public class SchemaToStorageFormatImplTest {
                 = new TypeReference<Map<String, Object>>() {
         };
         try {
-            return objectMapper.readValue(this.getClass().getResource(s), typeRef);
-        } catch (IOException | IllegalArgumentException e) {
+            return objectMapper.readValue(this.getClass().getResourceAsStream(s), typeRef);
+        } catch (JacksonException | IllegalArgumentException _) {
             fail("Failed to load schema from file:" + s);
         }
 

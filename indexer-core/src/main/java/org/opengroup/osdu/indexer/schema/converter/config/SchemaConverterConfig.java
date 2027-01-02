@@ -29,4 +29,7 @@ public interface SchemaConverterConfig {
     Map<String, String> getPrimitiveTypesMap();
     Set<String> getProcessedArraysTypes();
     String getDefaultObjectArraysType();
+    default boolean isAsIngestedCoordinatesEnabled() {
+        return false;
+    }
 }

@@ -31,6 +31,8 @@ import java.util.Map;
 import java.util.Map.Entry;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
+import java.util.function.Function;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
@@ -43,6 +45,12 @@ public class PropertiesProcessor {
     private static final String DEF_PREFIX = "#/definitions/";
     private static final String LINK_PREFIX = "^srn";
     private static final String LINK_TYPE = "link";
+    private static final String DOUBLE_TYPE = "double";
+    private static final String STRING_TYPE = "string";
+    private static final String VERTICAL_COORDINATE_REFERENCE_SYSTEM_ID = "VerticalCoordinateReferenceSystemID";
+    private static final Set<String> AS_INGESTED_COORDINATES_DEFINITIONS = Set.of(
+            "AbstractAnyCrsFeatureCollection",
+            "anyCrsGeoJsonFeatureCollection");
 
     private final Definitions definitions;
     private final String pathPrefix;
@@ -95,6 +103,11 @@ public class PropertiesProcessor {
             String definitionIdentity = getDefinitionIdentity(definitionSubRef);
 
             if (schemaConverterConfig.getSkippedDefinitions().contains(definitionIdentity)) {
+                if (schemaConverterConfig.isAsIngestedCoordinatesEnabled()
+                        && AS_INGESTED_COORDINATES_DEFINITIONS.contains(definitionIdentity)
+                        && pathPrefix != null && !pathPrefix.isEmpty()) {
+                    return asIngestedCoordinatesSchemaEntries();
+                }
                 return Stream.empty();
             }
 
@@ -288,6 +301,17 @@ public class PropertiesProcessor {
         }
 
         return ofItems;
+    }
+
+    private Stream<Map<String, Object>> asIngestedCoordinatesSchemaEntries() {
+        return Stream.of(
+                storageSchemaEntry(DOUBLE_TYPE, pathPrefixWithDot + "FirstPoint.X"),
+                storageSchemaEntry(DOUBLE_TYPE, pathPrefixWithDot + "FirstPoint.Y"),
+                storageSchemaEntry(DOUBLE_TYPE, pathPrefixWithDot + "FirstPoint.Z"),
+                storageSchemaEntry(STRING_TYPE, pathPrefixWithDot + Constants.COORDINATE_REFERENCE_SYSTEM_ID),
+                storageSchemaEntry(STRING_TYPE, pathPrefixWithDot + VERTICAL_COORDINATE_REFERENCE_SYSTEM_ID),
+                storageSchemaEntry(STRING_TYPE, pathPrefixWithDot + Constants.VERTICAL_UNIT_ID)
+        ).flatMap(Function.identity());
     }
 
     private Stream<Map<String, Object>> storageSchemaEntry(String kind, String path) {

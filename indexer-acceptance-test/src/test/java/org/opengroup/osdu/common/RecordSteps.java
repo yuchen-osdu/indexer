@@ -20,170 +20,148 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
-import static org.opengroup.osdu.util.Config.getEntitlementsDomain;
-import static org.opengroup.osdu.util.Config.getStorageBaseURL;
-import static org.opengroup.osdu.util.HTTPClient.indentatedResponseBody;
-import static org.opengroup.osdu.util.JsonPathMatcher.FindArrayInJson;
-
-import co.elastic.clients.elasticsearch._types.Result;
-import co.elastic.clients.elasticsearch._types.mapping.TypeMapping;
-import co.elastic.clients.elasticsearch.core.DeleteResponse;
-import co.elastic.clients.elasticsearch.core.SearchResponse;
-import co.elastic.clients.elasticsearch.core.search.Hit;
-import co.elastic.clients.elasticsearch.indices.get_mapping.IndexMappingRecord;
-import co.elastic.clients.json.JsonpUtils;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.google.common.collect.MapDifference;
-import com.google.common.collect.Maps;
+import static org.opengroup.osdu.util.JsonPathMatcher.findArrayInJson;
 import com.google.gson.Gson;
-import com.google.gson.reflect.TypeToken;
 import io.cucumber.datatable.DataTable;
 import java.io.IOException;
-import java.lang.reflect.Type;
+import java.io.UncheckedIOException;
+import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Random;
 import java.util.UUID;
-import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
-import java.util.logging.Level;
-import lombok.extern.java.Log;
+import java.util.stream.Collectors;
+import java.util.stream.Stream;
+import java.util.Locale;
+import lombok.Getter;
+import lombok.extern.slf4j.Slf4j;
 import org.opengroup.osdu.core.common.http.CollaborationContextFactory;
-import org.opengroup.osdu.core.common.model.entitlements.Acl;
 import org.opengroup.osdu.core.common.model.http.CollaborationContext;
-import org.opengroup.osdu.core.common.model.storage.Record;
-import org.opengroup.osdu.core.common.model.storage.UpsertRecords;
-import org.opengroup.osdu.models.Setup;
+import org.opengroup.osdu.core.common.model.legal.Legal;
+import org.opengroup.osdu.core.common.model.search.QueryRequest;
+import org.opengroup.osdu.core.common.model.search.QueryResponse;
+import org.opengroup.osdu.core.test.client.ClientException;
+import org.opengroup.osdu.core.test.client.HttpResponse;
+import org.opengroup.osdu.core.test.client.model.storage.CreateRecordsResponse;
+import org.opengroup.osdu.core.test.client.model.storage.RecordAcl;
+import org.opengroup.osdu.core.test.client.model.storage.RecordLegal;
+import org.opengroup.osdu.core.test.client.model.storage.StorageRecord;
+import org.opengroup.osdu.core.test.service.ServiceType;
+import org.opengroup.osdu.core.test.util.polling.PollingClient;
+import org.opengroup.osdu.core.test.util.TestFileUtil;
 import org.opengroup.osdu.models.TestIndex;
-import org.opengroup.osdu.models.record.RecordData;
-import org.opengroup.osdu.util.ElasticUtils;
-import org.opengroup.osdu.util.FileHandler;
-import org.opengroup.osdu.util.HTTPClient;
-import org.opengroup.osdu.util.HttpResponse;
-import org.opengroup.osdu.util.PollingConfig;
-import org.opengroup.osdu.util.PollingResult;
-import org.opengroup.osdu.util.PollingUtils;
-import org.springframework.util.CollectionUtils;
+import org.opengroup.osdu.models.TestIndexSetup;
 
-@Log
+/**
+ * Step implementations for the indexer acceptance tests.
+ *
+ * <p>The tests never access Elasticsearch. Whatever the indexer produced is observed through the
+ * Search API, and the only operations on indices are the public indexer endpoints for deleting the
+ * index of a kind and reindexing it. Indexing is asynchronous, so every check polls until the
+ * expected state shows up or the polling budget of {@link PollingClient} is used up.
+ */
+@Getter
+@Slf4j
 public class RecordSteps extends TestsBase {
-    private Map<String, TestIndex> inputIndexMap = new HashMap<>();
-    private ObjectMapper mapper = new ObjectMapper();
-    private boolean shutDownHookAdded = false;
 
-    private String timeStamp = String.valueOf(System.currentTimeMillis() + new Random().nextInt(10000));
-    private List<Map<String, Object>> records;
-    private Map<String, String> headers = httpClient.getCommonHeader();
+    private final Map<String, TestIndex> inputIndexMap = new HashMap<>();
+    private boolean schemasInitialized = false;
+    private final String timeStamp = String.valueOf(System.currentTimeMillis() + new Random().nextInt(10000));
+
+    private String[] lastIngestedRecordIds;
+    private final Map<String, List<String>> ingestedRecordIdsByKind = new LinkedHashMap<>();
     private final Map<String, String> resolvedCollaborationHeaders = new HashMap<>();
 
-    private UpsertRecords upsertedRecordsWithXcollab;
-    public static final String DpsHeaders_COLLABORATION = "x-collaboration";
-    public static final String X_COLLABORATION = "collaborationId";
+    public static final String DPS_HEADERS_COLLABORATION = "x-collaboration";
 
-    public RecordSteps(HTTPClient httpClient) {
-        super(httpClient);
-    }
-
-    public RecordSteps(HTTPClient httpClient, ElasticUtils elasticUtils) {
-        super(httpClient, elasticUtils);
-    }
-
-    /******************One time cleanup for whole feature**************/
-    public void tearDown() {
-        for (String kind : inputIndexMap.keySet()) {
-            TestIndex testIndex = inputIndexMap.get(kind);
-            testIndex.cleanupIndex(kind);
-            testIndex.deleteSchema(kind);
-        }
-
-        if (!CollectionUtils.isEmpty(records)) {
-            cleanupRecords();
-        }
-    }
-
-    protected void cleanupRecords() {
-        for (Map<String, Object> testRecord : records) {
-            String id = testRecord.get("id").toString();
-            httpClient.send("DELETE", getStorageBaseURL() + "records/" + id, null, headers, httpClient.getAccessToken());
-            log.info("Deleted the records");
-        }
-    }
+    /** Seconds the exists query waits so freshly indexed documents become visible to it. */
+    private static final int EXISTS_QUERY_WAIT_SECONDS = 40;
 
     public void the_schema_is_created_with_the_following_kind(DataTable dataTable) {
-
-        List<Setup> inputList = dataTable.asList(Setup.class);
-        for (Setup input : inputList) {
+        List<TestIndexSetup> inputList = dataTable.asList(TestIndexSetup.class);
+        for (TestIndexSetup input : inputList) {
             TestIndex testIndex = getTextIndex();
-            testIndex.setHttpClient(httpClient);
             testIndex.setIndex(generateActualName(input.getIndex(), timeStamp));
             testIndex.setKind(generateActualName(input.getKind(), timeStamp));
             testIndex.setSchemaFile(input.getSchemaFile());
             inputIndexMap.put(testIndex.getKind(), testIndex);
         }
 
-        /******************One time setup for whole feature**************/
-        if (!shutDownHookAdded) {
-            for (String kind : inputIndexMap.keySet()) {
-                TestIndex testIndex = inputIndexMap.get(kind);
-                testIndex.setupSchema();
-            }
+        // One-time setup for the whole feature.
+        if (!schemasInitialized) {
+            inputIndexMap.values().forEach(TestIndex::setupSchema);
+            schemasInitialized = true;
         }
-        addShutDownHook();
     }
 
     public void i_ingest_records_with_the_for_a_given(String record, String dataGroup, String kind) {
-
         String actualKind = generateActualName(kind, timeStamp);
         try {
-            String fileContent = FileHandler.readFile(String.format("%s.%s", record, "json"));
-            records = new Gson().fromJson(fileContent, new TypeToken<List<Map<String, Object>>>() {}.getType());
+            StorageRecord[] templates = TestFileUtil.readTestDataFile(record + ".json", StorageRecord[].class);
             String createTime = java.time.Instant.now().toString();
-
-            for (Map<String, Object> testRecord : records) {
-                if(testRecord.containsKey("data")) {
-                    Map<String, Object> data = (Map<String, Object>)testRecord.get("data");
-                    if(data != null && data.size() > 0) {
-                        data = replaceValues(data, timeStamp);
-                        testRecord.put("data", data);
-                    }
-                }
-
-                testRecord.put("kind", actualKind);
-                testRecord.put("id", generateRecordId(testRecord));
-                testRecord.put("legal", generateLegalTag());
-                String[] x_acl = {generateActualName(dataGroup,timeStamp)+"."+getEntitlementsDomain()};
-                Acl acl = Acl.builder().viewers(x_acl).owners(x_acl).build();
-                testRecord.put("acl", acl);
-                String[] kindParts = kind.split(":");
-                String authority = tenantMap.get(kindParts[0]);
-                String source = kindParts[1];
-                testRecord.put("authority", authority);
-                testRecord.put("source", source);
-                testRecord.put("createUser", "TestUser");
-                testRecord.put("createTime", createTime);
-            }
-            String payLoad = new Gson().toJson(records);
-            log.log(Level.INFO, "Start ingesting records={0}", payLoad);
-            HttpResponse httpResponse = httpClient.send("PUT", getStorageBaseURL() + "records", payLoad, headers, httpClient.getAccessToken());
-            log.info(String.format("Response body: %s\n Correlation id: %s\nResponse Status code: %s", indentatedResponseBody(httpResponse.getEntity(String.class)), httpResponse.getHeaders().get("correlation-id"), httpResponse.getStatus()));
-            assertEquals(201, httpResponse.getStatus());
-
+            RecordLegal legal = toRecordLegal(generateLegalTag());
+            RecordAcl acl = toRecordAcl(dataGroup);
+            StorageRecord[] storageRecords = Arrays.stream(templates)
+                .map(template -> new StorageRecord(
+                    generateRecordId(template.id(), actualKind),
+                    template.version(),
+                    actualKind,
+                    acl,
+                    replaceValues(template.data(), timeStamp),
+                    legal,
+                    template.ancestry(),
+                    template.tags(),
+                    template.meta(),
+                    template.modifyTime(),
+                    template.modifyUser(),
+                    createTime,
+                    "TestUser"))
+                .toArray(StorageRecord[]::new);
+            log.info("Start ingesting records={}", new Gson().toJson(storageRecords));
+            HttpResponse<CreateRecordsResponse> httpResponse = storageClient.putRecords(storageRecords);
+            log.info("Response body: {}\nResponse Status code: {}", describe(httpResponse.body()), httpResponse.statusCode());
+            assertEquals(201, httpResponse.statusCode());
+            lastIngestedRecordIds = httpResponse.body().recordIds();
+            ingestedRecordIdsByKind.computeIfAbsent(actualKind, k -> new ArrayList<>())
+                .addAll(Arrays.asList(lastIngestedRecordIds));
         } catch (Exception ex) {
-            throw new AssertionError(ex.getMessage());
+            throw new AssertionError(ex.getMessage(), ex);
         }
     }
 
-    protected String generateRecordId(Map<String, Object> testRecord) {
-        return generateActualId(testRecord.get("id").toString(), timeStamp, testRecord.get("kind").toString());
+    /** The response with the record ids spelled out; the default array rendering hides them. */
+    private static String describe(CreateRecordsResponse response) {
+        return response == null ? "null" : String.format(
+            "CreateRecordsResponse[recordCount=%d, recordIds=%s, skippedRecordIds=%s, recordIdVersions=%s]",
+            response.recordCount(), Arrays.toString(response.recordIds()),
+            Arrays.toString(response.skippedRecordIds()), Arrays.toString(response.recordIdVersions()));
+    }
+
+    private String generateRecordId(String rawId, String kind) {
+        return generateActualId(rawId, timeStamp, kind);
+    }
+
+    private static RecordLegal toRecordLegal(Legal legal) {
+        return new RecordLegal(
+            legal.getLegaltags().toArray(String[]::new),
+            legal.getOtherRelevantDataCountries().toArray(String[]::new));
+    }
+
+    private RecordAcl toRecordAcl(String dataGroup) {
+        String[] acl = {generateActualName(dataGroup, timeStamp) + "." + org.opengroup.osdu.util.Config.getEntitlementsDomain()};
+        return new RecordAcl(acl, acl);
     }
 
     public void i_should_get_the_documents_for_the_in_the_Elastic_Search(int expectedCount, String index) throws Throwable {
         index = generateActualName(index, timeStamp);
-        long numOfIndexedDocuments = createIndex(index);
+        long numOfIndexedDocuments = getRecordsInIndex(index, expectedCount);
         assertEquals(expectedCount, numOfIndexedDocuments);
     }
 
@@ -192,40 +170,10 @@ public class RecordSteps extends TestsBase {
         getRecordsInIndex(index, 0);
     }
 
-    public void i_should_get_the_elastic_for_the_tenant_testindex_timestamp_well_in_the_Elastic_Search(String expectedMapping, String kind, String index) throws Throwable {
-        index = generateActualName(index, timeStamp);
-        Map<String, IndexMappingRecord> elasticMapping = elasticUtils.getMapping(index);
-        assertNotNull(elasticMapping);
-
-        String[] kindParts = kind.split(":");
-        String authority = tenantMap.get(kindParts[0]);
-        String source = kindParts[1];
-        expectedMapping = expectedMapping.replaceAll("<authority-id>", authority).replaceAll("<source-id>", source);
-
-        // ES may return the mapping under a physical index name that differs from the alias
-        IndexMappingRecord typeMapping = elasticMapping.get(index);
-        if (typeMapping == null && !elasticMapping.isEmpty()) {
-            typeMapping = elasticMapping.values().iterator().next();
-        }
-        assertNotNull(typeMapping, "No mapping found for index: " + index + " (keys: " + elasticMapping.keySet() + ")");
-
-        StringBuilder collector = new StringBuilder();
-        TypeMapping mappings = typeMapping.mappings();
-        JsonpUtils.toString(mappings, collector);
-        Type type = new TypeToken<Map<String, Object>>() {}.getType();
-        Map<String, Object> mapping = new Gson().fromJson(collector.toString(), type);
-
-        assertNotNull(mapping);
-        assertTrue(areJsonEqual(expectedMapping, mapping.toString()));
-    }
-
-    public void i_can_validate_indexed_attributes(String index, String kind) throws Throwable {
+    public void i_can_validate_indexed_attributes(String index, String kind) {
         String authority = tenantMap.get(kind.substring(0, kind.indexOf(":")));
-        index = generateActualName(index, timeStamp);
-        long numOfIndexedDocuments = createIndex(index);
-        List<Map<String, Object>> hits = elasticUtils.fetchRecordsByAttribute(index, "authority", authority);
-
-        assertTrue(hits.size() > 0);
+        final String idx = generateActualName(index, timeStamp);
+        List<Map<String, Object>> hits = awaitAttributeHits(idx, "authority", authority);
         for (Map<String, Object> result : hits) {
             assertTrue(result.containsKey("authority"));
             assertEquals(authority, result.get("authority"));
@@ -237,113 +185,141 @@ public class RecordSteps extends TestsBase {
 
     public void iShouldGetTheNumberDocumentsForTheIndexInTheElasticSearchWithOutSkippedAttribute(int expectedCount, String index, String skippedAttributes) throws Throwable {
         final String idx = generateActualName(index, timeStamp);
+        final String kind = kindOf(idx);
         assertQueryReturns(expectedCount, idx,
             String.format("exist-query excluding %s", skippedAttributes),
-            () -> { try { return elasticUtils.fetchRecordsByExistQuery(idx, skippedAttributes); } catch (Exception e) { return -1L; } });
+            () -> countByExists(kind, skippedAttributes));
     }
 
-    public void iShouldBeAbleToSearchRecordByTagKeyAndTagValue(String index, String tagKey, String tagValue, int expectedNumber) throws Throwable {
+    public void iShouldBeAbleToSearchRecordByTagKeyAndTagValue(String index, String tagKey, String tagValue, int expectedNumber) {
         final String idx = generateActualName(index, timeStamp);
+        final String kind = kindOf(idx);
         assertQueryReturns(expectedNumber, idx,
             String.format("tag query %s=%s", tagKey, tagValue),
-            () -> { try { return elasticUtils.fetchRecordsByTags(idx, tagKey, tagValue); } catch (Exception e) { return -1L; } });
+            () -> countOf(SearchQueries.byTag(kind, tagKey, tagValue)));
     }
 
     public void iShouldCleanupIndicesOfExtendedKinds(String extendedKinds) throws Throwable {
         String[] kinds = extendedKinds.split(",");
-        for(String kind : kinds) {
+        for (String kind : kinds) {
             String actualKind = this.generateActualName(kind.trim(), timeStamp);
             TestIndex testIndex = this.getInputIndexMap().get(actualKind);
             testIndex.cleanupIndex(actualKind);
         }
     }
 
-    public void iShouldBeAbleToSearchRecordByFieldAndFieldValue(String index, String fieldKey, String fieldValue, int expectedNumber) throws Throwable {
+    public void iShouldBeAbleToSearchRecordByFieldAndFieldValue(String index, String fieldKey, String fieldValue, int expectedNumber) {
         final String idx = generateActualName(index, timeStamp);
-        assertQueryReturns(expectedNumber, idx,
-            String.format("field query %s=%s", fieldKey, fieldValue),
-            () -> { try { return elasticUtils.fetchRecordsByFieldAndFieldValue(idx, fieldKey, fieldValue); } catch (Exception e) { return -1L; } });
+        final String kind = kindOf(idx);
+        final String value = generateActualName(fieldValue, timeStamp);
+        try {
+            assertQueryReturns(expectedNumber, idx,
+                String.format("field query %s=%s", fieldKey, value),
+                () -> countOf(SearchQueries.byField(kind, fieldKey, value)));
+        } catch (AssertionError e) {
+            attachIndexDiagnostics();
+            throw e;
+        }
     }
 
-    public void i_should_get_the_documents_for_the_in_the_Elastic_Search_by_geoQuery (
+    /** Attaches what Search returns for every ingested record, to tell "not indexed" from "indexed differently". */
+    private void attachIndexDiagnostics() {
+        StringBuilder report = new StringBuilder();
+        Gson gson = new Gson();
+        ingestedRecordIdsByKind.forEach((kind, ids) -> {
+            report.append("\nDocuments of kind '").append(kind).append("':\n");
+            for (String id : ids) {
+                try {
+                    List<Map<String, Object>> documents = recordsOf(kind, "id:" + SearchQueries.quote(id), Map.of());
+                    report.append(id).append(": ").append(documents.isEmpty() ? "not found by Search" : gson.toJson(documents)).append("\n");
+                } catch (RuntimeException e) {
+                    report.append(id).append(": Search failed: ").append(e.getMessage()).append("\n");
+                }
+            }
+        });
+
+        log.warn("Index diagnostics:\n{}", report);
+        if (scenario != null) {
+            scenario.attach(report.toString().getBytes(StandardCharsets.UTF_8), "text/plain", "Index diagnostics");
+        }
+    }
+
+    public void i_should_get_the_documents_for_the_in_the_Elastic_Search_by_geoQuery(
             int expectedNumber, String index, Double topLatitude, Double topLongitude, Double bottomLatitude, Double bottomLongitude, String field) throws Throwable {
         final String idx = generateActualName(index, timeStamp);
+        final String kind = kindOf(idx);
         assertQueryReturns(expectedNumber, idx,
             String.format("geo bounding-box query on %s", field),
-            () -> { try { return elasticUtils.fetchRecordsByGeoWithinQuery(idx, field, topLatitude, topLongitude, bottomLatitude, bottomLongitude); } catch (Exception e) { return -1L; } });
+            () -> countOf(SearchQueries.withinBoundingBox(
+                kind, field, topLatitude, topLongitude, bottomLatitude, bottomLongitude)));
     }
 
     public void i_should_get_the_documents_for_the_in_the_Elastic_Search_by_AsIngestedCoordinates(
             int expectedNumber, String index, Double topPointX, Double bottomPointX, String pointX, Double topPointY, Double bottomPointY, String pointY) throws Throwable {
         final String idx = generateActualName(index, timeStamp);
+        final String kind = kindOf(idx);
         assertQueryReturns(expectedNumber, idx,
             String.format("AsIngestedCoordinates bounding-box on (%s,%s)", pointX, pointY),
-            () -> { try { return elasticUtils.fetchRecordsByAsIngestedCoordinates(idx, pointX, topPointX, bottomPointX, pointY, topPointY, bottomPointY); } catch (Exception e) { return -1L; } });
+            () -> countOf(SearchQueries.withinCoordinateRanges(
+                kind, pointX, topPointX, bottomPointX, pointY, topPointY, bottomPointY)));
     }
 
     public void i_should_get_the_documents_for_the_in_the_Elastic_Search_by_nestedQuery(
             int expectedNumber, String index, String path, String firstNestedField, String firstNestedValue, String secondNestedField, String secondNestedValue)
             throws Throwable {
         final String idx = generateActualName(index, timeStamp);
+        final String kind = kindOf(idx);
         assertQueryReturns(expectedNumber, idx,
             String.format("nested query on %s (%s=%s, %s=%s)", path, firstNestedField, firstNestedValue, secondNestedField, secondNestedValue),
-            () -> { try { return elasticUtils.fetchRecordsByNestedQuery(idx, path, firstNestedField, firstNestedValue, secondNestedField, secondNestedValue); } catch (Exception e) { return -1L; } });
+            () -> countOf(SearchQueries.nested(
+                kind, path, firstNestedField, firstNestedValue, secondNestedField, secondNestedValue)));
     }
 
     public void i_should_be_able_search_documents_for_the_by_flattened_inner_properties(int expectedCount, String index, String flattenedField,
                                                                                         String flattenedFieldValue) throws Throwable {
         final String idx = generateActualName(index, timeStamp);
+        final String kind = kindOf(idx);
         assertQueryReturns(expectedCount, idx,
             String.format("flattened inner-property query %s=%s", flattenedField, flattenedFieldValue),
-            () -> { try { return elasticUtils.fetchRecordsWithFlattenedFieldsQuery(idx, flattenedField, flattenedFieldValue); } catch (Exception e) { return -1L; } });
+            () -> countOf(SearchQueries.byField(kind, flattenedField, flattenedFieldValue)));
     }
 
     public void i_should_get_object_in_search_response_without_hints_in_schema(String objectField, String index, String recordFile, String acl, String kind)
             throws Throwable {
         index = generateActualName(index, timeStamp);
-
         createIndex(index);
 
-        String expectedRecord = FileHandler.readFile(String.format("%s.%s", recordFile, "json"));
+        StorageRecord[] fileRecords = TestFileUtil.readTestDataFile(recordFile + ".json", StorageRecord[].class);
+        Map<String, Object> expectedData = fileRecords[0].data();
 
-        RecordData[] fileRecordData = mapper.readValue(expectedRecord, RecordData[].class);
-        RecordData expectedRecordData = fileRecordData[0];
-
-        RecordData actualRecordData = elasticUtils.fetchDataFromObjectsArrayRecords(index);
-
-        assertEquals(expectedRecordData.getData().get(objectField),actualRecordData.getData().get(objectField));
+        Map<String, Object> actualData = firstRecordDataOf(index);
+        assertEquals(expectedData.get(objectField), actualData.get(objectField));
     }
 
-    public void i_should_get_object_in_search_response(String innerField, String index)
-            throws Throwable {
+    public void i_should_get_object_in_search_response(String innerField, String index) throws Throwable {
         index = generateActualName(index, timeStamp);
-
         createIndex(index);
-
-        RecordData actualRecordData = elasticUtils.fetchDataFromObjectsArrayRecords(index);
-
-        assertTrue(actualRecordData.getData().containsKey(innerField));
+        List<Map<String, Object>> records = recordsOf(kindOf(index), null, Map.of());
+        assertTrue(!records.isEmpty(), "Search returned no record for index " + index);
+        assertTrue(records.stream().anyMatch(record -> SearchQueries.hasPath(record.get("data"), innerField)),
+            "Expected '" + innerField + "' in the data of a record of " + index + " but got " + records);
     }
+
 
     public void i_should_get_string_array_in_search_response(String index, String field, String fieldValue, String arrayField, String desiredArrayValue)
             throws Throwable {
-        // Wait for index to be populated before searching by attribute
         index = generateActualName(index, timeStamp);
         createIndex(index);
-
-        final List<Map<String, Object>> elasticRecordData = elasticUtils.fetchRecordsByAttribute(index, field, fieldValue);
-        assertEquals(1, elasticRecordData.size());
+        final List<Map<String, Object>> searchRecordData = awaitAttributeHits(index, field, fieldValue);
+        assertEquals(1, searchRecordData.size());
         final List<String> stringList = Arrays.asList(arrayField.split("\\."));
-        final Map<String, Object> jsonRecord = elasticRecordData.get(0);
-        assertEquals(String.join(",", (ArrayList<String>) FindArrayInJson(jsonRecord, stringList)), desiredArrayValue);
-    }
-
-    public void i_create_index_with_mapping_file_for_a_given_kind(String mappingFile, String index, String kind) throws Throwable {
-        String actualKind = generateActualName(kind, timeStamp);
-        TestIndex testIndex = getInputIndexMap().get(actualKind);
-        testIndex.setMappingFile(mappingFile);
-        this.getInputIndexMap().put(actualKind, testIndex);
-        testIndex.addIndex();
+        final Map<String, Object> jsonRecord = searchRecordData.get(0);
+        Object arrayValue = findArrayInJson(jsonRecord, stringList);
+        assertTrue(arrayValue instanceof List<?>, "Expected array at path: " + arrayField);
+        String actualArrayValue = ((List<?>) arrayValue).stream()
+            .map(String::valueOf)
+            .collect(Collectors.joining(","));
+        assertEquals(desiredArrayValue, actualArrayValue);
     }
 
     public void i_ingest_records_with_xcollab_value_included_with_the_with_for_a_given(String xCollab,
@@ -353,116 +329,65 @@ public class RecordSteps extends TestsBase {
         String actualKind = generateActualName(kind, timeStamp);
         xCollab = resolveCollaborationHeader(xCollab);
         try {
-            String fileContent = FileHandler.readFile(String.format("%s.%s", record, "json"));
-            records = new Gson().fromJson(fileContent, new TypeToken<List<Map<String, Object>>>() {
-            }.getType());
+            StorageRecord[] templates = TestFileUtil.readTestDataFile(record + ".json", StorageRecord[].class);
             String createTime = java.time.Instant.now().toString();
+            RecordLegal legal = toRecordLegal(generateLegalTag());
+            RecordAcl acl = toRecordAcl(dataGroup);
+            StorageRecord[] storageRecords = Arrays.stream(templates)
+                .map(template -> new StorageRecord(
+                    generateRecordId(template.id(), actualKind),
+                    template.version(),
+                    actualKind,
+                    acl,
+                    replaceValues(template.data(), timeStamp),
+                    legal,
+                    template.ancestry(),
+                    template.tags(),
+                    template.meta(),
+                    template.modifyTime(),
+                    template.modifyUser(),
+                    createTime,
+                    "TestUser"))
+                .toArray(StorageRecord[]::new);
+            log.info("Start ingesting records with x-collab={}", new Gson().toJson(storageRecords));
 
-            for (Map<String, Object> testRecord : records) {
-                if (testRecord.containsKey("data")) {
-                    Map<String, Object> data = (Map<String, Object>) testRecord.get("data");
-                    if (data != null && data.size() > 0) {
-                        data = replaceValues(data, timeStamp);
-                        testRecord.put("data", data);
-                    }
-                }
+            HttpResponse<CreateRecordsResponse> httpResponse =
+                storageClient.putRecords(storageRecords, Map.of(DPS_HEADERS_COLLABORATION, xCollab));
+            log.info("Response body: {}\nResponse Status code: {}", describe(httpResponse.body()), httpResponse.statusCode());
+            assertEquals(201, httpResponse.statusCode());
 
-                testRecord.put("kind", actualKind);
-                testRecord.put("id", generateRecordId(testRecord));
-                testRecord.put("legal", generateLegalTag());
-                String[] x_acl = {generateActualName(dataGroup, timeStamp) + "." + getEntitlementsDomain()};
-                Acl acl = Acl.builder().viewers(x_acl).owners(x_acl).build();
-                testRecord.put("acl", acl);
-                String[] kindParts = kind.split(":");
-                String authority = tenantMap.get(kindParts[0]);
-                String source = kindParts[1];
-                testRecord.put("authority", authority);
-                testRecord.put("source", source);
-                testRecord.put("createUser", "TestUser");
-                testRecord.put("createTime", createTime);
-            }
-
-            // put record in WIP by the use of x-collaboration header
-            Map<String, String> headerXcollab = httpClient.getCommonHeader();
-            headerXcollab.put(DpsHeaders_COLLABORATION, xCollab);
-
-            String payLoad = new Gson().toJson(records);
-            log.log(Level.INFO, "Start ingesting records={0}", payLoad);
-            HttpResponse httpResponse = httpClient.send("PUT",
-                    getStorageBaseURL() + "records",
-                    payLoad,
-                    headerXcollab,
-                    httpClient.getAccessToken());
-
-            String responseEntity = httpResponse.getEntity(String.class);
-            log.info(String.format("Response body with xcollab: %s\n Correlation id: %s\nResponse Status code: %s",
-                    indentatedResponseBody(responseEntity),
-                    httpResponse.getHeaders().get("correlation-id"),
-                    httpResponse.getStatus()));
-            assertEquals(201, httpResponse.getStatus());
-
-            // remember record id for future tests
-            upsertedRecordsWithXcollab = mapper.readValue(responseEntity, UpsertRecords.class);
-            upsertedRecordsWithXcollab.getRecordIds()
-                    .forEach(recordId -> log.info("Record ids with xcollab : " + recordId));
-
-            Optional<String> recordWithXcollab = upsertedRecordsWithXcollab.getRecordIds().stream().findAny();
-            assertTrue(recordWithXcollab.isPresent());
+            lastIngestedRecordIds = httpResponse.body().recordIds();
+            assertNotNull(lastIngestedRecordIds);
+            assertTrue(lastIngestedRecordIds.length > 0);
+            Arrays.stream(lastIngestedRecordIds).forEach(id -> log.info("Ingested record with x-collab: {}", id));
 
         } catch (Exception ex) {
-            throw new AssertionError(ex.getMessage());
+            throw new AssertionError(ex.getMessage(), ex);
         }
     }
 
     protected void i_should_get_the_documents_with_xcollab_value_included_for_the_in_the_Elastic_Search(
-            int expectedNumber, String xcollab, String index) throws Exception {
+            int expectedNumber, String xcollab, String index) {
 
         index = generateActualName(index, timeStamp);
         xcollab = resolveCollaborationHeader(xcollab);
-        // upsertedRecordsWithoutXcollab should have id received from previous steps
-        String id = upsertedRecordsWithXcollab.getRecordIds().stream().findAny().get();
-        log.log(Level.INFO, String.format("Try to find in Elastic a record with X collab with id : %s ", id));
 
-        SearchResponse<Record> searchResponse = null;
-        // should wait while Storage will publish Record into queue,
-        // then Index-queue should read message and pass it with http request to Indexer
-        // Indexer then will index the record into Elastic
+        String id = Arrays.stream(lastIngestedRecordIds).findAny()
+            .orElseThrow(() -> new AssertionError("No record IDs from previous ingest step"));
+        log.info("Looking for record with x-collab in Search, id={}", id);
+
         CollaborationContextFactory collaborationContextFactory = new CollaborationContextFactory();
         Optional<CollaborationContext> collaborationContext = collaborationContextFactory.create(xcollab);
-        String collaborationId = collaborationContext.orElseThrow().getId();
+        log.info("Collaboration context id={}", collaborationContext.orElseThrow().getId());
 
-        final String idx = index;
-        PollingResult<SearchResponse<Record>> pollingResult = PollingUtils.pollWithRetry(
-            PollingConfig.documentPolling(),
-            () -> {
-                try {
-                    return elasticUtils.fetchRecordsByIdAndMustHaveXcollab(idx, id, collaborationId);
-                } catch (Exception e) {
-                    return null;
-                }
-            },
-            resp -> resp != null && resp.hits().total().value() > 0,
-            context -> {
-                if (context.getAttempt() > 0 && context.getAttempt() % 3 == 0) {
-                    try { elasticUtils.refreshIndex(idx); } catch (IOException e) { /* ignore */ }
-                }
-            }
-        );
-        searchResponse = pollingResult.isSuccess() ? pollingResult.getValue() : 
-            elasticUtils.fetchRecordsByIdAndMustHaveXcollab(index, id, collaborationId);
-
-        log.log(Level.INFO,
-                String.format("xcollab feature: print searchResponse while being get a record by id and x-collab : %s",
-                        searchResponse));
-        assertEquals(expectedNumber, searchResponse.hits().total().value());
-
-        // delete test record in namespace
-        List<Hit<Record>> hits = searchResponse.hits().hits();
-
-        String elasticId = hits.stream().findAny().get().id();
-        DeleteResponse deleteResponse = elasticUtils.deleteRecordsById(index, elasticId);
-        log.log(Level.INFO, String.format("Deleting record from Elasticsearch in index: %s with id: %s", index, elasticId));
-        assertEquals(deleteResponse.result(), Result.Deleted);
+        // Search applies the collaboration context from the request header, so the record is only
+        // returned when it was indexed into that collaboration.
+        final String kind = kindOf(index);
+        final Map<String, String> headers = Map.of(DPS_HEADERS_COLLABORATION, xcollab);
+        final QueryRequest request = SearchQueries.byId(kind, id);
+        assertQueryReturns(expectedNumber, index,
+            String.format("id query %s in collaboration %s", id, xcollab),
+            () -> countOf(request, headers));
     }
 
     // Each collaboration test run needs a fresh UUID so Storage does not attach the request to stale
@@ -470,66 +395,211 @@ public class RecordSteps extends TestsBase {
     // resolved header value within the scenario.
     // Examples:
     // "id=<uuid>,application=pws" -> "id=123e4567-e89b-12d3-a456-426614174000,application=pws"
-    // "id=<uuid>,application=app-<timestamp>" -> "id=123e4567-e89b-12d3-a456-426614174000,application=app-1781678406809"
+    // "id=<uuid>,application=app-<timestamp>" -> "id=123e4567-...,application=app-1781678406809"
     private String resolveCollaborationHeader(String rawXCollab) {
         return resolvedCollaborationHeaders.computeIfAbsent(rawXCollab, key ->
-                generateActualName(key, timeStamp).replace("<uuid>", UUID.randomUUID().toString()));
+            generateActualName(key, timeStamp).replace("<uuid>", UUID.randomUUID().toString()));
     }
 
     private Map<String, Object> replaceValues(Map<String, Object> data, String timeStamp) {
-        for(String key : data.keySet()) {
-            Object value = data.get(key);
-            Object replacedValue = replaceValue(value, timeStamp);
-            data.put(key, replacedValue);
-        }
+        if (data == null) return null;
+        data.replaceAll((key, value) -> replaceValue(value, timeStamp));
         return data;
     }
 
-    private List<Object> replaceValues(List<Object> values, String timeStamp) {
+    private List<Object> replaceValues(List<?> values, String timeStamp) {
         List<Object> replacedValues = new ArrayList<>();
-        for(Object value : values) {
-            Object replacedValue = replaceValue(value, timeStamp);
-            replacedValues.add(replacedValue);
+        for (Object value : values) {
+            replacedValues.add(replaceValue(value, timeStamp));
         }
+        return replacedValues;
+    }
 
+    private Map<String, Object> replaceMapValues(Map<?, ?> values, String timeStamp) {
+        Map<String, Object> replacedValues = new HashMap<>();
+        values.forEach((key, value) -> replacedValues.put(String.valueOf(key), replaceValue(value, timeStamp)));
         return replacedValues;
     }
 
     private Object replaceValue(Object value, String timeStamp) {
-        Object replacedValue = value;
-
-        if(value instanceof String) {
-            String rawValue = (String) value;
+        if (value instanceof String rawValue) {
             for (Map.Entry<String, String> tenant : tenantMap.entrySet()) {
-                rawValue = rawValue.replaceAll(tenant.getKey() + ":", tenant.getValue() + ":");
+                rawValue = rawValue.replace(tenant.getKey() + ":", tenant.getValue() + ":");
             }
-            replacedValue = rawValue.replaceAll("<timestamp>", timeStamp);
+            return rawValue.replace("<timestamp>", timeStamp);
+        } else if (value instanceof List<?> values) {
+            return replaceValues(values, timeStamp);
+        } else if (value instanceof Map<?, ?> values) {
+            return replaceMapValues(values, timeStamp);
         }
-        else if(value instanceof List) {
-            replacedValue = replaceValues((List)value, timeStamp);
-        }
-        else if(value instanceof Map) {
-            replacedValue = replaceValues((Map<String, Object>) value, timeStamp);
-        }
-
-        return replacedValue;
+        return value;
     }
 
+    // ============ SEARCH HELPERS ============
 
-    private long createIndex(String index) throws InterruptedException, IOException {
-        PollingResult<Long> result = PollingUtils.pollForDocuments(index, PollingConfig.documentPolling(), elasticUtils);
-        if (!result.isSuccess()) {
-            fail(String.format("Index '%s' not created: %s", index, result.getFailureReason()));
-        }
-        return result.getValue();
+    /** Waits until at least one document of the index is searchable. */
+    private long createIndex(String index) {
+        return pollForCount(index, null, "documents to be indexed");
     }
 
-    private long getRecordsInIndex(String index, int expectedCount) throws InterruptedException, IOException {
-        PollingResult<Long> result = PollingUtils.pollForExpectedCount(index, expectedCount, PollingConfig.documentPollingWithExpectedCount(), elasticUtils);
-        if (!result.isSuccess()) {
-            fail(String.format("Expected %d documents in index '%s', but polling failed: %s", expectedCount, index, result.getFailureReason()));
+    private long getRecordsInIndex(String index, int expectedCount) {
+        return pollForCount(index, (long) expectedCount, expectedCount + " documents");
+    }
+
+    private long pollForCount(String index, Long expectedCount, String description) {
+        final String kind = kindOf(index);
+        long started = System.currentTimeMillis();
+        long last = -1;
+        for (int attempt = 0; attempt < PollingClient.DEFAULT_MAX_ATTEMPTS; attempt++) {
+            try {
+                last = countOf(SearchQueries.all(kind));
+                if (expectedCount == null ? last > 0 : last == expectedCount) {
+                    return last;
+                }
+            } catch (RuntimeException e) {
+                log.warn("Attempt {} while waiting for {} on '{}' failed: {}",
+                        attempt + 1, description, index, e.getMessage());
+            }
+            sleepBetweenPolls();
         }
-        return result.getValue();
+        fail(String.format("Expected %s in '%s' but last count was %d after %.1fs%s",
+                description, index, last, (System.currentTimeMillis() - started) / 1000.0, diagnose(index)));
+        return last;
+    }
+
+    /** What Search holds for the kind of the index, to tell a missing document from a wrong query. */
+    private String diagnose(String index) {
+        try {
+            String kind = kindOf(index);
+            QueryResponse response = search(SearchQueries.records(kind, null), Map.of());
+            if (response == null) {
+                return String.format(" [Search has no index for kind %s]", kind);
+            }
+            List<Map<String, Object>> results = response.getResults();
+            return String.format(" [Search holds %d documents of kind %s; first: %s]", response.getTotalCount(), kind,
+                    results == null || results.isEmpty() ? null : results.get(0));
+        } catch (RuntimeException e) {
+            return " [diagnostics failed: " + e.getMessage() + "]";
+        }
+    }
+
+    private void sleepBetweenPolls() {
+        try {
+            Thread.sleep(PollingClient.DEFAULT_INTERVAL_SECONDS * 1000L);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            fail("Interrupted while polling Search");
+        }
+    }
+
+    /**
+     * The kind behind an index name in this scenario. Records are ingested with the kind written in
+     * the step, which can differ from the kind of the schema file registered for the scenario, so the
+     * ingested kinds come first. The indexer derives the index name from the kind by lower-casing it
+     * and replacing the colons with dashes.
+     */
+    private String kindOf(String index) {
+        return Stream.concat(
+                ingestedRecordIdsByKind.keySet().stream(),
+                inputIndexMap.values().stream().map(testIndex -> unquote(testIndex.getKind())))
+            .filter(kind -> index.equals(indexNameOf(kind)))
+            .findFirst()
+            .orElseThrow(() -> new AssertionError(String.format(
+                "No kind is known for index '%s'; ingested kinds: %s", index,
+                ingestedRecordIdsByKind.keySet())));
+    }
+
+    static String indexNameOf(String kind) {
+        return kind == null ? null : kind.toLowerCase(Locale.ROOT).replace(':', '-');
+    }
+
+    /**
+     * Values of data tables in scenario outlines keep the quotes written in the examples table,
+     * unlike step parameters, which Cucumber unquotes.
+     */
+    static String unquote(String value) {
+        if (value != null && value.length() >= 2 && value.startsWith("\"") && value.endsWith("\"")) {
+            return value.substring(1, value.length() - 1);
+        }
+        return value;
+    }
+
+    /**
+     * Number of records matching the request. A kind without an index answers 404, which is the same
+     * as no records for the purposes of the checks. Other failures raise {@link ClientException}.
+     */
+    private long countOf(QueryRequest request) {
+        return countOf(request, Map.of());
+    }
+
+    private long countOf(QueryRequest request, Map<String, String> headers) {
+        QueryResponse response = search(request, headers);
+        return response == null ? 0L : response.getTotalCount();
+    }
+
+    private List<Map<String, Object>> recordsOf(String kind, String query, Map<String, String> headers) {
+        QueryResponse response = search(SearchQueries.records(kind, query), headers);
+        return response == null || response.getResults() == null ? List.of() : response.getResults();
+    }
+
+    private QueryResponse search(QueryRequest request, Map<String, String> headers) {
+        try {
+            return searchClient.query(request, headers).body();
+        } catch (ClientException e) {
+            if (e.getStatusCode() == 404) {
+                log.info("Search found nothing for kind '{}': {}", request.getKind(), e.getMessage());
+                return null;
+            }
+            throw e;
+        }
+    }
+
+    private long countByExists(String kind, String field) {
+        try {
+            Thread.sleep(EXISTS_QUERY_WAIT_SECONDS * 1000L);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            fail("Interrupted while waiting before the exists query");
+        }
+        return countOf(SearchQueries.exists(kind, field));
+    }
+
+    private List<Map<String, Object>> attributeHitsOf(String index, String field, String value) {
+        return recordsOf(kindOf(index), field + ":" + SearchQueries.quote(value), Map.of());
+    }
+
+    @SuppressWarnings("unchecked")
+    private Map<String, Object> firstRecordDataOf(String index) {
+        List<Map<String, Object>> records = recordsOf(kindOf(index), null, Map.of());
+        assertTrue(!records.isEmpty(), "Search returned no record for index " + index);
+        Object data = records.get(0).get("data");
+        assertTrue(data instanceof Map, "The first record of " + index + " has no data object");
+        return (Map<String, Object>) data;
+    }
+
+    private List<Map<String, Object>> awaitAttributeHits(String index, String field, String value) {
+        long started = System.currentTimeMillis();
+        List<Map<String, Object>> hits = List.of();
+        Throwable lastError = null;
+        for (int attempt = 0; attempt < PollingClient.DEFAULT_MAX_ATTEMPTS; attempt++) {
+            try {
+                hits = attributeHitsOf(index, field, value);
+                lastError = null;
+                if (hits != null && !hits.isEmpty()) {
+                    return hits;
+                }
+            } catch (RuntimeException | AssertionError e) {
+                lastError = e;
+                log.warn("Attempt {} reading {}={} on '{}' failed: {}",
+                        attempt + 1, field, value, index, e.getMessage());
+            }
+            sleepBetweenPolls();
+        }
+        fail(String.format(
+                "Expected documents with %s=%s on '%s' but found none after %.1fs%s",
+                field, value, index, (System.currentTimeMillis() - started) / 1000.0,
+                lastError == null ? "" : ". Last error: " + lastError.getMessage()));
+        return hits;
     }
 
     /**
@@ -539,59 +609,130 @@ public class RecordSteps extends TestsBase {
      * what timed out.
      */
     private void assertQueryReturns(int expectedCount, String index, String queryDescription,
-                                    Supplier<Long> queryCount) throws InterruptedException {
-        PollingResult<Long> result = PollingUtils.pollForQueryResultCount(
-            index, expectedCount, queryCount, elasticUtils);
-        if (!result.isSuccess()) {
-            fail(String.format(
-                "Expected %d documents from %s on '%s' but got %s after %.1fs in %d attempts",
-                expectedCount, queryDescription, index,
-                result.getValue(), result.getTotalWaitTimeSeconds(), result.getAttempts()));
+                                    Supplier<Long> queryCount) {
+        long started = System.currentTimeMillis();
+        Long last = null;
+        for (int attempt = 0; attempt < PollingClient.DEFAULT_MAX_ATTEMPTS; attempt++) {
+            try {
+                last = queryCount.get();
+                if (last != null && last == expectedCount) {
+                    assertEquals(expectedCount, last.longValue());
+                    return;
+                }
+            } catch (RuntimeException e) {
+                log.warn("Attempt {} for {} on '{}' failed: {}",
+                        attempt + 1, queryDescription, index, e.getMessage());
+            }
+            sleepBetweenPolls();
         }
-        assertEquals(expectedCount, result.getValue().longValue());
+        fail(String.format(
+                "Expected %d documents from %s on '%s' but got %s after %.1fs in %d attempts%s",
+                expectedCount, queryDescription, index, last,
+                (System.currentTimeMillis() - started) / 1000.0, PollingClient.DEFAULT_MAX_ATTEMPTS,
+                diagnose(index)));
     }
 
-    private Boolean areJsonEqual(String firstJson, String secondJson) {
-        Gson gson = new Gson();
-        Type mapType = new TypeToken<Map<String, Object>>() {}.getType();
-        Map<String, Object> firstMap = gson.fromJson(firstJson, mapType);
-        Map<String, Object> secondMap = gson.fromJson(secondJson, mapType);
+    // ============ INDEX LIFECYCLE METHODS ============
 
-        MapDifference<String, Object> result = Maps.difference(firstMap, secondMap);
-        if (result != null && result.entriesDiffering().isEmpty()) return true;
-        log.info(String.format("difference: %s", result.entriesDiffering()));
-        return false;
+    public void i_delete_index_via_service_endpoint(String kind) {
+        String actualKind = generateActualName(kind, timeStamp);
+        indexerClient.deleteIndex(actualKind);
+        log.info("Deleted index via indexer service for kind '{}'", actualKind);
     }
 
-    @Override
-    protected String getApi() {
-        return null;
+    // ============ REINDEX V1 METHODS ============
+
+    private int lastReindexStatusCode;
+    private long documentCountBeforeReindex;
+    private String reindexIndex;
+
+    /**
+     * Drops the index of the kind through the public indexer endpoint after all ingested records
+     * are searchable. The records stay in Storage, so a reindex has to bring them all back.
+     */
+    public void i_prepare_missing_documents_before_reindex(String index) {
+        assertNotNull(lastIngestedRecordIds, "Records must be ingested before preparing reindex");
+        assertTrue(lastIngestedRecordIds.length > 0, "No ingested record IDs available for reindex");
+        reindexIndex = generateActualName(index, timeStamp);
+        documentCountBeforeReindex = getRecordsInIndex(reindexIndex, lastIngestedRecordIds.length);
+        indexerClient.deleteIndex(kindOf(reindexIndex));
+        getRecordsInIndex(reindexIndex, 0);
+        log.info("Deleted the index of '{}' with {} documents, retaining the records in Storage",
+            reindexIndex, documentCountBeforeReindex);
     }
 
-    @Override
-    protected String getHttpMethod() {
-        return null;
+    public void i_trigger_reindex_for_kind_with_cursor(String kind, String cursor) {
+        triggerReindex(generateActualName(kind, timeStamp), cursor, Map.of());
     }
 
-    public Map<String, TestIndex> getInputIndexMap() {
-        return inputIndexMap;
+    public void i_trigger_reindex_for_kind_with_force_clean(String kind) {
+        String actualKind = generateActualName(kind, timeStamp);
+        triggerReindex(actualKind, "", Map.of("force_clean", "true"));
     }
 
-    public String getTimeStamp() {
-        return timeStamp;
+    public void i_should_be_able_to_search_record_with_index_by_numeric_range(
+            int expectedCount, String index, String field, double lower, double upper) {
+        String actualIndex = generateActualName(index, timeStamp);
+        assertQueryReturns(expectedCount, actualIndex,
+            field + " in [" + lower + ", " + upper + "]",
+            () -> countOf(SearchQueries.withinRange(kindOf(actualIndex), field, lower, upper)));
     }
 
-    public String generateActualName(String rawName) {
-        for (Map.Entry<String, String> tenant : tenantMap.entrySet()) {
-            rawName = rawName.replaceAll(tenant.getKey(), tenant.getValue());
+    public void i_trigger_reindex_for_invalid_kind(String invalidKind, String cursor) {
+        try {
+            triggerReindex(invalidKind, cursor, Map.of());
+        } catch (ClientException e) {
+            if (e.getStatusCode() != 400) {
+                throw e;
+            }
+            lastReindexStatusCode = e.getStatusCode();
+            log.info("Expected invalid-kind reindex response: {}", e.getMessage());
         }
-        return rawName.replaceAll("<timestamp>", timeStamp);
     }
 
-    protected void addShutDownHook() {
-        if (!shutDownHookAdded) {
-            Runtime.getRuntime().addShutdownHook(new Thread(this::tearDown));
-            shutDownHookAdded = true;
+    public void i_should_get_successful_reindex_response() {
+        assertTrue(lastReindexStatusCode == 200 || lastReindexStatusCode == 202,
+            "Expected a successful reindex response (200 or 202), but got: " + lastReindexStatusCode);
+    }
+
+    public void i_should_verify_reindexed_documents_in_index(String index) {
+        String actualIndex = generateActualName(index, timeStamp);
+        assertEquals(reindexIndex, actualIndex, "Verify the index prepared for reindex");
+        assertTrue(documentCountBeforeReindex > 0, "A non-empty baseline is required for reindex");
+        getRecordsInIndex(actualIndex, Math.toIntExact(documentCountBeforeReindex));
+        String kind = kindOf(actualIndex);
+        for (String id : lastIngestedRecordIds) {
+            assertEquals(1, countOf(SearchQueries.byId(kind, id)),
+                "Reindex must restore the removed document: " + id);
         }
     }
+
+    public void i_should_get_reindex_error_response_with_status_code(int expectedStatusCode) {
+        assertEquals(expectedStatusCode, lastReindexStatusCode, "Unexpected reindex error status code");
+    }
+
+    private void triggerReindex(String kind, String cursor, Map<String, String> queryParams) {
+        Map<String, String> payload = new HashMap<>();
+        payload.put("kind", kind);
+        payload.put("cursor", cursor);
+        String body = new Gson().toJson(payload);
+        HttpResponse<?> response;
+        if (queryParams.isEmpty()) {
+            response = indexerClient.reindex(body);
+        } else {
+            // IndexerClient.reindex(body, Map) treats the map as headers, so query parameters go in the path.
+            String query = queryParams.entrySet().stream()
+                .map(e -> URLEncoder.encode(e.getKey(), StandardCharsets.UTF_8) + "="
+                    + URLEncoder.encode(e.getValue(), StandardCharsets.UTF_8))
+                .collect(Collectors.joining("&"));
+            try {
+                response = indexerClient.post(DEFAULT_USER, ServiceType.INDEXER_V2, "reindex?" + query, body);
+            } catch (IOException e) {
+                throw new UncheckedIOException(e);
+            }
+        }
+        lastReindexStatusCode = response.statusCode();
+        log.info("Reindex of kind='{}' with params={} returned status={}", kind, queryParams, lastReindexStatusCode);
+    }
+
 }

@@ -131,7 +131,7 @@ public class IndexAliasServiceImpl implements IndexAliasService{
         GetAliasResponse response = elasticsearchClient.indices().getAlias(request);
 
         Set<String> allAliases = new HashSet<>();
-        response.result().values().forEach(aliasMap ->
+        response.aliases().values().forEach(aliasMap ->
             allAliases.addAll(aliasMap.aliases().keySet())
         );
 
@@ -159,7 +159,7 @@ public class IndexAliasServiceImpl implements IndexAliasService{
 
         try {
             GetAliasResponse response = client.indices().getAlias(request);
-            if(response.result().isEmpty()){
+            if(response.aliases().isEmpty()){
                 /* index resolved from kind is actual concrete index
                  * Example:
                  * {
@@ -181,7 +181,7 @@ public class IndexAliasServiceImpl implements IndexAliasService{
              *    }
              * }
              */
-            for (Map.Entry<String, IndexAliases> entry: response.result().entrySet()){
+            for (Map.Entry<String, IndexAliases> entry: response.aliases().entrySet()){
                 String actualIndex = entry.getKey();
                 List<String> aliaseNames = entry.getValue().aliases().keySet().stream().toList();
                 if(aliaseNames.contains(index)){

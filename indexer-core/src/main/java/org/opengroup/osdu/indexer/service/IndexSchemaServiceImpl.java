@@ -134,21 +134,21 @@ public class IndexSchemaServiceImpl implements IndexSchemaService {
             return;
         }
 
-        if (indexExist) {
-            try {
+        try {
+            if (indexExist) {
                 // merge the mapping
                 this.mappingService.createMapping(restClient, schemaObj, index, true);
-            } catch (ElasticsearchMappingException e) {
-                // acknowledge for TaskQueue and not retry
-                if (e.getStatus() == HttpStatus.SC_BAD_REQUEST) {
-                    throw new AppException(RequestStatus.SCHEMA_CONFLICT, e.getMessage(), "error creating or merging index mapping");
-                }
-                throw e;
+            } else {
+                // create index with mapping
+                Map<String, Object> mapping = this.mappingService.getIndexMappingFromRecordSchema(schemaObj);
+                this.indicesService.createIndex(restClient, index, null, mapping);
             }
-        } else {
-            // create index with mapping
-            Map<String, Object> mapping = this.mappingService.getIndexMappingFromRecordSchema(schemaObj);
-            this.indicesService.createIndex(restClient, index, null, mapping);
+        } catch (ElasticsearchMappingException e) {
+            // acknowledge for TaskQueue and not retry
+            if (e.getStatus() == HttpStatus.SC_BAD_REQUEST) {
+                throw new AppException(RequestStatus.SCHEMA_CONFLICT, e.getMessage(), "error creating or merging index mapping");
+            }
+            throw e;
         }
     }
 

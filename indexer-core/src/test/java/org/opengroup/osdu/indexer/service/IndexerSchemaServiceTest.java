@@ -18,6 +18,7 @@ import static java.util.Map.entry;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 import static org.mockito.ArgumentMatchers.any;
@@ -34,7 +35,7 @@ import static org.mockito.Mockito.when;
 import static org.mockito.MockitoAnnotations.initMocks;
 
 import co.elastic.clients.elasticsearch.ElasticsearchClient;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.databind.ObjectMapper;
 import com.google.gson.Gson;
 import com.google.gson.reflect.TypeToken;
 import java.io.BufferedReader;
@@ -164,19 +165,15 @@ public class IndexerSchemaServiceTest {
     }
 
     @Test
-    public void should_throw500_givenInvalidSchemaCacheHit_getIndexerInputSchemaTest() {
-        try {
-            String invalidSchema = "{}}";
-            when(schemaService.getSchema(any())).thenReturn(invalidSchema);
+    public void should_throw500_givenInvalidSchemaCacheHit_getIndexerInputSchemaTest() throws Exception {
+        String invalidSchema = "{}}";
+        when(schemaService.getSchema(any())).thenReturn(invalidSchema);
 
-            this.sut.getIndexerInputSchema(kind, false);
-            fail("Should throw exception");
-        } catch (AppException e) {
-            assertEquals(HttpStatus.SC_INTERNAL_SERVER_ERROR, e.getError().getCode());
-            assertEquals("An error has occurred while normalizing the schema.", e.getError().getMessage());
-        } catch (Exception e) {
-            fail("Should not throw exception" + e.getMessage());
-        }
+        AppException exception = assertThrows(AppException.class,
+                () -> this.sut.getIndexerInputSchema(kind, false));
+
+        assertEquals(HttpStatus.SC_INTERNAL_SERVER_ERROR, exception.getError().getCode());
+        assertEquals("An error has occurred while normalizing the schema.", exception.getError().getMessage());
     }
 
     @Test
@@ -438,6 +435,35 @@ public class IndexerSchemaServiceTest {
         } catch (Exception e) {
             fail("Should not throw this exception " + e.getMessage());
         }
+    }
+
+    @Test
+    public void should_throw_mapping_conflict_when_createIndex_concurrentMergeFailsWithBadRequest() throws IOException, URISyntaxException {
+        String kind = "tenant1:avocet:completion:1.0.0";
+        String reason = "Failed to merge mapping onto existing index";
+        String storageSchema = "{" +
+                "  \"kind\": \"tenant1:avocet:completion:1.0.0\"," +
+                "  \"schema\": [" +
+                "    {" +
+                "      \"path\": \"status\"," +
+                "      \"kind\": \"string\"" +
+                "    }" +
+                "  ]" +
+                "}";
+        Map<String, OperationType> schemaMessages = new HashMap<>();
+        schemaMessages.put(kind, OperationType.create_schema);
+
+        when(this.elasticIndexNameResolver.getIndexNameFromKind(kind)).thenReturn(kind.replace(":", "-"));
+        when(this.schemaCache.get(kind)).thenReturn(null);
+        when(this.indicesService.isIndexExist(any(), any())).thenReturn(false);
+        when(this.schemaService.getSchema(kind)).thenReturn(storageSchema);
+        when(this.indicesService.createIndex(any(), any(), any(), any()))
+                .thenThrow(new ElasticsearchMappingException(reason, HttpStatus.SC_BAD_REQUEST));
+
+        AppException e = assertThrows(AppException.class, () -> this.sut.processSchemaMessages(schemaMessages));
+        assertEquals(RequestStatus.SCHEMA_CONFLICT, e.getError().getCode());
+        assertEquals("error creating or merging index mapping", e.getError().getMessage());
+        assertEquals(reason, e.getError().getReason());
     }
 
     @Test
